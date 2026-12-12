@@ -3,7 +3,8 @@
 A pure-PHP Tor client that speaks the Tor protocol itself. It builds real
 three-hop circuits with `CREATE2`/ntor, extends them with `RELAY_EXTEND2`, and
 loads v3 onion services through descriptor fetch, introduction and rendezvous —
-with **no `tor` binary, no SOCKS proxy, no HTTP proxy and no external process**.
+with **no `tor` binary, no external SOCKS/HTTP proxy and no external process**.
+A built-in SOCKS5 listener can expose those circuits to other programs.
 
 It also ships `bridge.php`, a small gateway that re-serves `.onion` pages on the
 ordinary web with rewritten links, so a normal browser can read onion sites
@@ -12,7 +13,9 @@ without Tor Browser.
 Verified live against the public network: v3 onion pages return `HTTP 200`
 through the full hidden-service flow, clearnet pages load through exit circuits,
 and `https://` works over both (self-signed certificates are accepted for
-`.onion` only; clearnet certificates are verified normally).
+`.onion` only; clearnet certificates are verified normally). The client also
+supports every HTTP method with JSON, form, raw and multipart bodies, cookies,
+gzip/deflate, raw TCP streams, exit-relay DNS and a SOCKS5 listener.
 
 ---
 
@@ -21,12 +24,15 @@ and `https://` works over both (self-signed certificates are accepted for
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Quick start (library)](#quick-start-library)
+- [HTTP methods and bodies](#http-methods-and-bodies)
+- [Raw streams, DNS and SOCKS5](#raw-streams-dns-and-socks5)
 - [The bridge](#the-bridge)
 - [Entry guards](#entry-guards)
 - [Redirects](#redirects)
 - [API reference](#api-reference)
 - [How it works](#how-it-works)
 - [Testing](#testing)
+- [Upstream parity](#upstream-parity)
 - [Troubleshooting](#troubleshooting)
 - [Security notes and limitations](#security-notes-and-limitations)
 - [Use cases](#use-cases)
@@ -111,6 +117,71 @@ A direct onion request when you already have the parts:
 $res = $tor->requestOnion('example…56chars….onion', 80, '/path', 60.0);
 ```
 
+## HTTP methods and bodies
+
+`get`, `post`, `put`, `patch`, `delete`, `head`, `options` and `send` all use
+the same circuit, onion and redirect code as `request()`:
+
+```php
+$res = $tor->post('http://svc.onion/register', [
+    'json' => ['node' => 'n1'],
+    'timeout' => 60,
+]);
+
+$res = $tor->put('http://svc.onion/state', [
+    'data' => ['job' => '7', 'note' => 'done'],
+]);
+
+$res = $tor->post('http://svc.onion/upload', [
+    'data' => ['job' => '7'],
+    'files' => [
+        'dump' => ['filename' => 'results.bin', 'data' => $bytes, 'type' => 'application/octet-stream'],
+    ],
+]);
+
+$res = $tor->send('PATCH', 'http://svc.onion/item/7', '{"state":"ok"}', [
+    'headers' => ['Content-Type' => 'application/json'],
+]);
+```
+
+`json`, `data` and `files` are mutually exclusive except that `data` may add
+plain fields to a multipart upload. Raw strings are sent unchanged. Headers
+are merged case-insensitively, and CR/LF/NUL in a method, path, header name or
+header value is rejected.
+
+Responses gain `text` and `charset`, gzip/deflate bodies are decoded, and
+`Set-Cookie` is stored per host. Buffered responses keep the original headers.
+
+## Raw streams, DNS and SOCKS5
+
+```php
+$sock = $tor->connect('example.com', 80, ['allowClearnet' => true, 'timeout' => 30]);
+$sock->sendAll("GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+$reply = $sock->recvAll(4096);
+$sock->close();
+
+$ips = $tor->resolve('example.com', ['allowClearnet' => true, 'timeout' => 30]);
+```
+
+`TorSocket` supports `sendAll`, `send`, `recv`, `recvAll`, `setTimeout` and
+`close`. `recv` returns `''` at end of stream and throws
+`TorStreamException` with reason `7` on timeout. Onion streams need no
+`allowClearnet` flag.
+
+The SOCKS5 listener tunnels `CONNECT` through `TorClient::connect()`; UDP
+`ASSOCIATE` is refused because Tor forwards TCP and hostname lookups only.
+
+```php
+use Torv3\Socks\Socks5Server;
+
+$server = new Socks5Server($tor, '127.0.0.1', 9050, allowClearnet: false);
+[$host, $port] = $server->bind();
+$server->serveForever();       // one connection at a time
+```
+
+Then use `curl --socks5-hostname 127.0.0.1:9050 http://example.com/` (add
+`--allowClearnet` to the server for clearnet targets).
+
 Response shape (all requests):
 
 ```php
@@ -119,6 +190,8 @@ Response shape (all requests):
     'headers' => ['content-type' => ['text/html']], // lower-case name => list
     'body'    => '…',
     'url'     => 'https://…',               // final URL (after redirects if enabled)
+    'text'    => '…',                       // body decoded with the response charset
+    'charset' => 'utf-8',
 ]
 ```
 
@@ -269,6 +342,8 @@ $res = $tor->request($url, [
 - Rejects loops (`Redirect loop detected at …`) and chains over the limit.
 - Re-checks `allowClearnet` on every hop, so an onion cannot silently send the
   client to the clearnet.
+- `301`/`302`/`303` turn a body-carrying request into a bodyless `GET` and drop
+  `Content-Type`/`Content-Length`; `307`/`308` replay the method and body.
 - `$res['url']` is the final URL.
 
 `bridge.php` always enables this, which is why onion pages that redirect
@@ -282,10 +357,16 @@ $res = $tor->request($url, [
 
 | Method | Purpose |
 | --- | --- |
-| `create(?string $cacheFile = null): self` | New client. `null` means no on-disk cache |
+| `create(?string $cacheFile = null, bool $useCookies = true): self` | New client. `null` means no on-disk cache |
+| `fetch(string $url, array $options = []): array` | One-shot create, bootstrap and request |
+| `send(string $method, string $url, string $body = '', array $options = []): array` | Any method with a raw body |
+| `get/post/put/patch/delete/head/options(string $url, array $options = []): array` | Verb helpers; `post` and the others accept `json`, `data`, `files`, `headers` |
+| `connect(string $host, int $port, array $options = []): TorSocket` | Raw TCP through a clearnet exit or onion rendezvous |
+| `resolve(string $host, array $options = []): array` | DNS through an exit relay |
+| `cookies(): CookieJar` | Session cookie jar |
 | `bootstrap(bool $force = false, int $ttl = 3600, bool $hsdirOnly = false): self` | Load or refresh the consensus. `hsdirOnly` keeps only HSDir relays for onion lookups |
 | `request(string $url, array $options = []): array` | Fetch a URL through Tor (see options below) |
-| `requestOnion(string $host, int $port, string $path, float $timeout = 30.0, bool $tls = false, ?string $clientAuthKey = null, int $maxBytes = 8388608): array` | Full v3 onion flow when the URL is already split |
+| `requestOnion(string $host, int $port, string $path, float $timeout = 30.0, bool $tls = false, ?string $clientAuthKey = null, int $maxBytes = 8388608, array $options = []): array` | Full v3 onion flow when the URL is already split |
 | `changeGuard(): RelayInfo` | Rotate the persistent entry guard |
 | `relays(): array` | Consensus relays, keyed by fingerprint |
 | `consensusParams(): array` | Consensus parameters (`hsdir-interval`, spreads, …) |
@@ -312,6 +393,11 @@ Lower-level building blocks are available too: `Torv3\Circuit\Circuit`,
 | `client_auth_key` | `null` | 32 raw bytes or base64 x25519 key for authorized onions |
 | `follow_redirects` | `false` | Follow `3xx` responses |
 | `max_redirects` | `5` | Redirect chain limit |
+| `method` | `GET` | HTTP method |
+| `body` | `''` | Raw request body |
+| `headers` | `[]` | Extra headers, merged case-insensitively |
+| `decode` | `true` | Reverse gzip/deflate and add `text`/`charset` |
+| `use_cookies` | `true` | Send and store session cookies |
 
 ### Exceptions
 
@@ -336,8 +422,10 @@ They carry no relay addresses in the bridge's user-facing messages.
    per layer. `RELAY_EARLY` is used only for `EXTEND`. Flow control uses
    authenticated SENDME v1 cells, and streams are multiplexed on the circuit.
 4. **Streams.** `RELAY_BEGIN` for TCP, `RELAY_BEGIN_DIR` for directory
-   connections. HTTP/1.0 is spoken directly over the stream; `https://` wraps
-   the stream in TLS.
+   connections, `RELAY_RESOLVE` for DNS, and `RELAY_BEGIN` plus a rendezvous
+   layer for onion streams. HTTP/1.0 is spoken directly over the stream;
+   `https://` wraps the stream in TLS. The SOCKS5 listener reuses
+   `TorClient::connect()` for every connection.
 5. **v3 onion services.**
    - Decode the 56-character address (pubkey, checksum, version).
    - Blind the identity key for the current time period and derive the
@@ -364,6 +452,10 @@ Offline vectors (no network needed):
 
 ```bash
 php tests/run.php            # main suite: 85 checks
+php tests/http_test.php      # methods, bodies, headers, cookies, gzip: 64 checks
+php tests/redirect_test.php  # redirect method/header rules: 17 checks
+php tests/socks_test.php     # SOCKS5 handshake and replies: 25 checks
+php tests/resolver_test.php  # RELAY_RESOLVED decoding: 6 checks
 php tests/guard_test.php     # guard stickiness and rotation
 php tests/bridge_test.php    # URL/cookie rewriting rules
 php tests/srv_test.php       # disaster shared-random value
@@ -371,11 +463,18 @@ php tests/onion_vector_test.php  # Tor's own HS vectors
 php tests/tls_test.php       # TLS transport (uses tests/tls_echo_server.php)
 ```
 
-Live network smoke test (downloads a consensus and builds circuits):
+Live network smoke tests (download a consensus and build circuits):
 
 ```bash
 php tests/live_smoke.php
+php tests/live_client.php    # GET, HEAD, raw TCP, DNS, POST and onion
 ```
+
+Measured on PHP 8.3.36: cold bootstrap 67.8 s (9,950 relays), clearnet GET
+HTTP 200 (577 bytes), HEAD HTTP 200, raw TCP `HTTP/1.1 200 OK`, DNS answers in
+about 2 s, JSON POST HTTP 200, and the DuckDuckGo v3 onion HTTP 200 (257,058
+bytes) in 103.8 s. Relay availability varies; one onion attempt failed during
+an HSDir circuit build and succeeded on retry.
 
 A full live check of both paths looks like this:
 
@@ -426,13 +525,39 @@ unaffected. This is a network condition, not a client error.
 
 ---
 
+## Upstream parity
+
+The PHP client now covers the client-facing part of `torv3py` main:
+
+- HTTP/1.0 over clearnet exits and v3 onion rendezvous, with redirects.
+- Every HTTP verb, JSON/form/raw/multipart bodies and custom headers.
+- Host-isolated session cookies, gzip/deflate decoding and `text`/`charset`.
+- Raw TCP streams (`connect()`), exit-relay DNS (`resolve()`) and a SOCKS5
+  listener.
+- Persistent guards, consensus bootstrap, client authorization and onion TLS.
+
+These upstream subsystems are **not** ported: bridge discovery, WebTunnel,
+Snowflake and other pluggable transports; onion-service hosting; circuit pooling,
+reuse and streaming downloads; `requests`/`urllib` adapters; consensus diffs and
+exit-policy-aware retry selection; and the Python CLI. The PHP client remains
+synchronous; PHP-FPM workers provide concurrency.
+
+---
+
 ## Security notes and limitations
 
 - **Not audited.** Treat this as experimental software; review it before using
   it where anonymity is critical.
 - **Client, not a service.** It fetches onion services; it cannot host one.
 - **v3 only.** 16-character v2 addresses are not supported.
-- **No SOCKS/HTTP proxy interface.** Use `TorClient` directly or `bridge.php`.
+- **SOCKS5 listener only.** There is no HTTP proxy interface, and the listener
+  serves one connection at a time because PHP has no worker threads.
+- **No bridge transports.** WebTunnel, Snowflake and obfs4 are not implemented;
+  the client connects directly to guards and authorities.
+- **No onion service hosting.** It fetches onion services; it does not publish
+  or host one.
+- **No circuit pool or streaming downloads.** Each HTTP request builds fresh
+  circuits, and response bodies are buffered under `max_bytes`.
 - **Blocking I/O.** Each PHP worker handles one request at a time.
 - **Onion TLS** accepts self-signed certificates because the onion address
   authenticates the endpoint (as Tor Browser does). Clearnet TLS is verified
@@ -478,8 +603,11 @@ src/
 ├── Circuit/                 circuit creation, extension, streams, flow control
 ├── Crypto/                  AES-CTR, Ed25519, Keccak/SHAKE, ntor, RSA verify
 ├── Directory/               consensus/microdescriptor fetch, guards, relay info
+├── Http/                    request building, bodies, cookies, gzip, redirects
 ├── Link/                    TLS link handshake and authentication
 ├── Onion/                   v3 addresses, descriptors, hs-ntor, INTRODUCE1
+├── Socks/                   SOCKS5 listener
+├── Stream/                  TorSocket and RELAY_RESOLVED decoder
 ├── Transport/               byte streams over TLS and circuits
 ├── TorClient.php            high-level API
 └── TorException.php         exception hierarchy
