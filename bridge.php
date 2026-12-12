@@ -619,8 +619,7 @@ code{background:#221b33;padding:.15rem .4rem;border-radius:.3rem}
 {$noticeHtml}
 {$limitWarning}
 <p style="margin-top:1rem;font-size:.9rem">Direct routing also works: <code>/bridge.php/http://example.onion/path</code></p>
-</div><center><a href="./about.html">About</a></center>
-</body></html>
+</div></body></html>
 HTML;
 }
 

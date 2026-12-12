@@ -220,7 +220,7 @@ final class Circuit
      */
     public function beginStream(string $host, int $port, bool $beginDir = false, float $timeout = 15.0): int
     {
-        $streamId = $this->nextStreamId++;
+        $streamId = $this->allocateStreamId();
 
         if ($beginDir) {
             $this->sendRelay(Commands::RELAY_BEGIN_DIR, $streamId, '', count($this->layers) - 1);
@@ -251,6 +251,47 @@ final class Circuit
         }
 
         throw new TorStreamException('Timed out waiting for RELAY_CONNECTED from ' . $host . ':' . $port);
+    }
+
+    /**
+     * Resolve a hostname through the exit relay (RELAY_RESOLVE).
+     *
+     * @return string[] IPv4/IPv6 addresses or hostnames
+     */
+    public function resolve(string $host, float $timeout = 15.0): array
+    {
+        $host = trim($host);
+        if ($host === '' || preg_match('/[\x00-\x20\x7f]/', $host) === 1) {
+            throw new TorProtocolException('Invalid hostname for RELAY_RESOLVE');
+        }
+
+        // RELAY_RESOLVE needs a stream ID even though it does not open a
+        // stream; the exit sends RELAY_RESOLVED back on that ID.
+        $streamId = $this->allocateStreamId();
+        $this->sendRelay(
+            Commands::RELAY_RESOLVE,
+            $streamId,
+            $host . "\x00",
+            count($this->layers) - 1
+        );
+
+        $reply = $this->waitForRelay(Commands::RELAY_RESOLVED, $timeout);
+        if ($reply['streamId'] !== $streamId) {
+            throw new TorProtocolException(
+                'RELAY_RESOLVED arrived on stream ' . $reply['streamId']
+                . ', expected ' . $streamId
+            );
+        }
+
+        return \Torv3\Stream\Resolver::parse($reply['data']);
+    }
+
+    /**
+     * Reserve a stream ID without sending BEGIN. RELAY_RESOLVE uses one.
+     */
+    public function allocateStreamId(): int
+    {
+        return $this->nextStreamId++;
     }
 
     /**

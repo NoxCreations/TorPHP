@@ -10,15 +10,21 @@ use Torv3\Crypto\Keccak;
 use Torv3\Directory\DirectoryFetcher;
 use Torv3\Directory\GuardSet;
 use Torv3\Directory\RelayInfo;
+use Torv3\Http\ContentDecoder;
+use Torv3\Http\CookieJar;
+use Torv3\Http\RedirectPolicy;
+use Torv3\Http\RequestBody;
+use Torv3\Http\RequestBuilder;
 use Torv3\Link\LinkSession;
 use Torv3\Onion\OnionV3;
+use Torv3\Stream\TorSocket;
 use Torv3\Transport\CircuitByteStream;
 use Torv3\Transport\TlsStream;
 
 /**
  * Public API: bootstrap from the consensus, build circuits and fetch URLs
  * through the Tor network (including v3 onion services) without any local
- * tor process, SOCKS proxy or HTTP proxy.
+ * tor process or external proxy. An optional SOCKS5 listener is included.
  */
 final class TorClient
 {
@@ -58,15 +64,44 @@ final class TorClient
 
     private ?GuardSet $guards = null;
 
-    private function __construct(?string $cacheFile)
+    private CookieJar $cookies;
+
+    private bool $useCookies;
+
+    private function __construct(?string $cacheFile, bool $useCookies = true)
     {
         $this->directory = new DirectoryFetcher($cacheFile);
         $this->guards = GuardSet::forCacheFile($cacheFile);
+        $this->cookies = new CookieJar();
+        $this->useCookies = $useCookies;
     }
 
-    public static function create(?string $cacheFile = null): self
+    public static function create(?string $cacheFile = null, bool $useCookies = true): self
     {
-        return new self($cacheFile);
+        return new self($cacheFile, $useCookies);
+    }
+
+    /**
+     * One-shot convenience wrapper around create()->bootstrap()->request().
+     *
+     * @param array<string, mixed> $options
+     * @return array{status: int, headers: array<string, string[]>, body: string, url: string}
+     */
+    public static function fetch(string $url, array $options = []): array
+    {
+        return self::create()->bootstrap()->request($url, $options);
+    }
+
+    public function cookies(): CookieJar
+    {
+        return $this->cookies;
+    }
+
+    public function setUseCookies(bool $enabled): self
+    {
+        $this->useCookies = $enabled;
+
+        return $this;
     }
 
     /**
@@ -259,8 +294,9 @@ final class TorClient
      *
      * @param array<string, mixed> $options allowClearnet (bool), timeout (float),
      *        max_bytes (int), client_auth_key (string), follow_redirects (bool),
-     *        max_redirects (int)
-     * @return array{status: int, headers: array<string, string[]>, body: string, url: string}
+     *        max_redirects (int), method (string), body (string),
+     *        headers (array), decode (bool), use_cookies (bool)
+     * @return array{status: int, headers: array<string, string[]>, body: string, url: string, text: string, charset: string}
      */
     public function request(string $url, array $options = []): array
     {
@@ -287,11 +323,31 @@ final class TorClient
         $maxRedirects = max(0, (int) ($options['max_redirects'] ?? 5));
         $seen = [$url => true];
         $current = $url;
+        $method = strtoupper((string) ($options['method'] ?? 'GET'));
+        $body = $options['body'] ?? '';
+        $headers = $options['headers'] ?? [];
+
+        if (!is_string($body)) {
+            throw new TorException('Request body must be a string');
+        }
+        if (!is_array($headers)) {
+            throw new TorException('Request headers must be an array');
+        }
+
+        $decode = (bool) ($options['decode'] ?? true);
+        $useCookies = (bool) ($options['use_cookies'] ?? $this->useCookies);
 
         for ($hop = 0; ; $hop++) {
-            $response = $this->requestOnce($current, $options);
+            $hopOptions = $options;
+            $hopOptions['method'] = $method;
+            $hopOptions['body'] = $body;
+            $hopOptions['headers'] = $headers;
+            $hopOptions['decode'] = $decode;
+            $hopOptions['use_cookies'] = $useCookies;
 
-            if (!$followRedirects || !in_array($response['status'], [301, 302, 303, 307, 308], true)) {
+            $response = $this->requestOnce($current, $hopOptions);
+
+            if (!$followRedirects || !RedirectPolicy::shouldFollow($response['status'])) {
                 return $response;
             }
 
@@ -309,9 +365,136 @@ final class TorClient
                 throw new TorException('Redirect loop detected at ' . $next);
             }
 
+            // 301/302/303 turn a body-carrying request into a bodyless GET;
+            // 307/308 replay the method and body unchanged.
+            $nextMethod = RedirectPolicy::nextMethod($response['status'], $method);
+            if ($nextMethod !== $method) {
+                $method = $nextMethod;
+                $body = '';
+                $headers = RedirectPolicy::withoutBodyHeaders($headers);
+            }
+
             $seen[$next] = true;
             $current = $next;
         }
+    }
+
+    /**
+     * Send one request with an arbitrary method and body.
+     *
+     * @param array<string, mixed> $options
+     * @return array{status: int, headers: array<string, string[]>, body: string, url: string, text: string, charset: string}
+     */
+    public function send(string $method, string $url, string $body = '', array $options = []): array
+    {
+        $options['method'] = $method;
+        $options['body'] = $body;
+
+        return $this->request($url, $options);
+    }
+
+    /**
+     * POST, PUT, PATCH, DELETE, HEAD or OPTIONS with JSON, form, raw or
+     * multipart body composed from json/data/files.
+     *
+     * @param array<string, mixed> $options
+     * @return array{status: int, headers: array<string, string[]>, body: string, url: string, text: string, charset: string}
+     */
+    public function requestBody(string $method, string $url, array $options = []): array
+    {
+        $encoded = RequestBody::encode(
+            $options['json'] ?? null,
+            $options['data'] ?? null,
+            array_key_exists('files', $options) && $options['files'] !== null
+                ? (array) $options['files']
+                : null
+        );
+
+        $headers = $options['headers'] ?? [];
+        if (!is_array($headers)) {
+            throw new TorException('Request headers must be an array');
+        }
+
+        if ($encoded['contentType'] !== null && !self::hasHeader($headers, 'content-type')) {
+            $headers['Content-Type'] = $encoded['contentType'];
+        }
+
+        unset($options['json'], $options['data'], $options['files']);
+        $options['method'] = $method;
+        $options['body'] = $encoded['body'];
+        $options['headers'] = $headers;
+
+        return $this->request($url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function get(string $url, array $options = []): array
+    {
+        return $this->requestBody('GET', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function post(string $url, array $options = []): array
+    {
+        return $this->requestBody('POST', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function put(string $url, array $options = []): array
+    {
+        return $this->requestBody('PUT', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function patch(string $url, array $options = []): array
+    {
+        return $this->requestBody('PATCH', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function delete(string $url, array $options = []): array
+    {
+        return $this->requestBody('DELETE', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function head(string $url, array $options = []): array
+    {
+        return $this->requestBody('HEAD', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function options(string $url, array $options = []): array
+    {
+        return $this->requestBody('OPTIONS', $url, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $headers
+     */
+    private static function hasHeader(array $headers, string $name): bool
+    {
+        foreach ($headers as $key => $_) {
+            if (strcasecmp((string) $key, $name) === 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -364,6 +547,16 @@ final class TorClient
         }
 
         $tls = $scheme === 'https';
+        $method = strtoupper((string) ($options['method'] ?? 'GET'));
+        $body = $options['body'] ?? '';
+        $headers = $options['headers'] ?? [];
+        if (!is_string($body)) {
+            throw new TorException('Request body must be a string');
+        }
+        if (!is_array($headers)) {
+            throw new TorException('Request headers must be an array');
+        }
+
         $clientAuthKey = $options['client_auth_key'] ?? null;
         if ($clientAuthKey !== null && !is_string($clientAuthKey)) {
             throw new TorException('client_auth_key must be a 32-byte string or base64');
@@ -377,7 +570,8 @@ final class TorClient
                 $timeout,
                 $tls,
                 $clientAuthKey,
-                (int) ($options['max_bytes'] ?? 8388608)
+                (int) ($options['max_bytes'] ?? 8388608),
+                $options
             );
         }
 
@@ -391,7 +585,12 @@ final class TorClient
             $path,
             $timeout,
             (int) ($options['max_bytes'] ?? 8388608),
-            $tls
+            $tls,
+            $method,
+            $body,
+            $headers,
+            (bool) ($options['decode'] ?? true),
+            (bool) ($options['use_cookies'] ?? $this->useCookies)
         );
     }
 
@@ -469,9 +668,13 @@ final class TorClient
         string $path,
         float $timeout,
         int $maxBytes = 8388608,
-        bool $tls = false
-    ): array
-    {
+        bool $tls = false,
+        string $method = 'GET',
+        string $body = '',
+        array $headers = [],
+        bool $decode = true,
+        bool $useCookies = true
+    ): array {
         if ($this->relays === []) {
             $this->bootstrap();
         }
@@ -490,13 +693,17 @@ final class TorClient
                 $path,
                 $this->timeoutFor($timeout),
                 $maxBytes,
-                $tls
+                $tls,
+                $method,
+                $body,
+                $headers,
+                $useCookies
             );
             $defaultPort = $tls ? 443 : 80;
             $response['url'] = ($tls ? 'https' : 'http') . '://' . $host
                 . ($port === $defaultPort ? '' : ':' . $port) . $path;
 
-            return $response;
+            return $this->finalizeResponse($response, $host, $method, $decode, $useCookies);
         } finally {
             $circuit->close();
         }
@@ -514,9 +721,66 @@ final class TorClient
         float $timeout = 30.0,
         bool $tls = false,
         ?string $clientAuthKey = null,
-        int $maxBytes = 8388608
-    ): array
-    {
+        int $maxBytes = 8388608,
+        array $options = []
+    ): array {
+        $method = strtoupper((string) ($options['method'] ?? 'GET'));
+        $body = $options['body'] ?? '';
+        $headers = $options['headers'] ?? [];
+        if (!is_string($body)) {
+            throw new TorException('Request body must be a string');
+        }
+        if (!is_array($headers)) {
+            throw new TorException('Request headers must be an array');
+        }
+
+        $decode = (bool) ($options['decode'] ?? true);
+        $useCookies = (bool) ($options['use_cookies'] ?? $this->useCookies);
+
+        [$circuit, $streamId] = $this->openOnionStream(
+            $host,
+            $port,
+            $this->timeoutFor($timeout),
+            $clientAuthKey
+        );
+
+        try {
+            $response = $this->httpExchange(
+                $circuit,
+                $streamId,
+                $host,
+                $port,
+                $path,
+                $this->timeoutFor($timeout),
+                $maxBytes,
+                $tls,
+                $method,
+                $body,
+                $headers,
+                $useCookies
+            );
+            $defaultPort = $tls ? 443 : 80;
+            $response['url'] = ($tls ? 'https' : 'http') . '://' . $host
+                . ($port === $defaultPort ? '' : ':' . $port) . $path;
+
+            return $this->finalizeResponse($response, $host, $method, $decode, $useCookies);
+        } finally {
+            $circuit->close();
+        }
+    }
+
+    /**
+     * Complete descriptor lookup, introduction and rendezvous, then open one
+     * stream to the service. The caller owns and closes the returned circuit.
+     *
+     * @return array{0: Circuit, 1: int}
+     */
+    private function openOnionStream(
+        string $host,
+        int $port,
+        float $timeout,
+        ?string $clientAuthKey
+    ): array {
         if ($this->relays === []) {
             $this->bootstrap();
         }
@@ -544,7 +808,6 @@ final class TorClient
         $this->descriptorRevisions[$blindedKey] = $revision;
 
         $introPoints = $parsed['introductionPoints'];
-
         if ($introPoints === []) {
             throw new TorOnionException('Descriptor for ' . $host . ' lists no usable introduction points');
         }
@@ -552,7 +815,6 @@ final class TorClient
         // Rendezvous point: the circuit must support the HSRend protocol.
         $rendezvousRelay = $this->pickHops(1, ['Fast', 'Running'], [])[0];
         $rendezvousCircuit = $this->buildCircuitTo($rendezvousRelay);
-
         $introCircuit = null;
 
         try {
@@ -624,25 +886,19 @@ final class TorClient
             $keys = $onion->processRend2($introduce, $rendezvous2['data']);
             $rendezvousCircuit->addRendezvousLayer($keys['df'], $keys['db'], $keys['kf'], $keys['kb']);
 
-            $streamId = $rendezvousCircuit->beginStream($onion->hostname(), $port, false, $this->timeoutFor($timeout));
-            $response = $this->httpExchange(
-                $rendezvousCircuit,
-                $streamId,
-                $host,
+            $streamId = $rendezvousCircuit->beginStream(
+                $onion->hostname(),
                 $port,
-                $path,
-                $this->timeoutFor($timeout),
-                $maxBytes,
-                $tls
+                false,
+                $this->timeoutFor($timeout)
             );
-            $defaultPort = $tls ? 443 : 80;
-            $response['url'] = ($tls ? 'https' : 'http') . '://' . $host
-                . ($port === $defaultPort ? '' : ':' . $port) . $path;
 
-            return $response;
+            return [$rendezvousCircuit, $streamId];
+        } catch (\Throwable $e) {
+            $rendezvousCircuit->close();
+            throw $e;
         } finally {
             $introCircuit?->close();
-            $rendezvousCircuit->close();
         }
     }
 
@@ -834,6 +1090,7 @@ final class TorClient
     /**
      * Send an HTTP/1.0 request over an open stream and read the response.
      *
+     * @param array<string, mixed> $headers
      * @return array{status: int, headers: array<string, string[]>, body: string}
      */
     private function httpExchange(
@@ -844,16 +1101,22 @@ final class TorClient
         string $path,
         float $timeout,
         int $maxBytes = 8388608,
-        bool $tls = false
+        bool $tls = false,
+        string $method = 'GET',
+        string $body = '',
+        array $headers = [],
+        bool $useCookies = true
     ): array {
-        $defaultPort = $tls ? 443 : 80;
-        $authority = $host . ($port === $defaultPort ? '' : ':' . $port);
-        $request = 'GET ' . $path . " HTTP/1.0\r\n"
-            . 'Host: ' . $authority . "\r\n"
-            . "User-Agent: TorPHP/1.0\r\n"
-            . "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-            . "Accept-Encoding: identity\r\n"
-            . "Connection: close\r\n\r\n";
+        $cookieHeader = $useCookies ? $this->cookies->headerFor($host) : null;
+        $request = RequestBuilder::build(
+            $method,
+            $host,
+            $port,
+            $path,
+            $headers,
+            $body,
+            $cookieHeader
+        );
 
         $tlsStream = null;
         if ($tls) {
@@ -876,6 +1139,7 @@ final class TorClient
         $deadline = microtime(true) + $timeout;
         $contentLength = null;
         $headersParsed = false;
+        $headOnly = strtoupper($method) === 'HEAD';
 
         while (microtime(true) < $deadline) {
             try {
@@ -897,12 +1161,18 @@ final class TorClient
 
             if (!$headersParsed && str_contains($raw, "\r\n\r\n")) {
                 $headersParsed = true;
-                $response = DirectoryFetcher::parseHttpResponse($raw);
-                $contentLength = isset($response['headers']['content-length'][0])
-                    ? (int) $response['headers']['content-length'][0]
+                $parsed = DirectoryFetcher::parseHttpResponse($raw);
+                $contentLength = isset($parsed['headers']['content-length'][0])
+                    ? (int) $parsed['headers']['content-length'][0]
                     : null;
-                $chunked = isset($response['headers']['transfer-encoding'][0])
-                    && stripos($response['headers']['transfer-encoding'][0], 'chunked') !== false;
+                $chunked = isset($parsed['headers']['transfer-encoding'][0])
+                    && stripos($parsed['headers']['transfer-encoding'][0], 'chunked') !== false;
+
+                // HEAD, 204 and 304 never carry a body; do not wait for a
+                // Content-Length that describes a body the server will omit.
+                if ($headOnly || in_array($parsed['status'], [204, 304], true) || $contentLength === 0) {
+                    break;
+                }
 
                 if ($contentLength === null && !$chunked) {
                     // Read until the remote closes the stream.
@@ -911,8 +1181,8 @@ final class TorClient
             }
 
             if ($headersParsed && $contentLength !== null) {
-                $response = DirectoryFetcher::parseHttpResponse($raw);
-                if (strlen($response['body']) >= $contentLength) {
+                $parsed = DirectoryFetcher::parseHttpResponse($raw);
+                if (strlen($parsed['body']) >= $contentLength) {
                     break;
                 }
             } elseif ($headersParsed && str_ends_with($raw, "0\r\n\r\n")) {
@@ -925,7 +1195,168 @@ final class TorClient
         }
         $circuit->closeStream($streamId);
 
-        return DirectoryFetcher::parseHttpResponse($raw);
+        $response = DirectoryFetcher::parseHttpResponse($raw);
+        if ($headOnly || in_array($response['status'], [204, 304], true)) {
+            $response['body'] = '';
+        }
+
+        return $response;
+    }
+
+    /**
+     * Decode content, expose text/charset, and update the session cookie jar.
+     *
+     * @param array{status: int, headers: array<string, string[]>, body: string} $response
+     * @return array{status: int, headers: array<string, string[]>, body: string, text: string, charset: string}
+     */
+    private function finalizeResponse(
+        array $response,
+        string $host,
+        string $method,
+        bool $decode,
+        bool $useCookies
+    ): array {
+        if ($useCookies && isset($response['headers']['set-cookie'])) {
+            $this->cookies->update($host, $response['headers']['set-cookie']);
+        }
+
+        if ($decode
+            && strtoupper($method) !== 'HEAD'
+            && $response['body'] !== ''
+            && isset($response['headers']['content-encoding'][0])) {
+            $response['body'] = ContentDecoder::decodeContent(
+                $response['body'],
+                $response['headers']['content-encoding'][0]
+            );
+        }
+
+        $contentType = $response['headers']['content-type'][0] ?? null;
+        [$text, $charset] = ContentDecoder::decodeText($response['body'], $contentType);
+        $response['text'] = $text;
+        $response['charset'] = $charset;
+
+        return $response;
+    }
+
+    /**
+     * Open a raw TCP stream through Tor. Clearnet targets need
+     * allowClearnet=true; .onion targets use the full rendezvous flow.
+     *
+     * @param array<string, mixed> $options allowClearnet, timeout, deadline,
+     *        client_auth_key, socket_timeout
+     */
+    public function connect(string $host, int $port, array $options = []): TorSocket
+    {
+        return $this->withDeadline($options, function () use ($host, $port, $options): TorSocket {
+            $host = strtolower(trim($host));
+            if ($host === '' || preg_match('/[\x00-\x20\x7f\/]/', $host) === 1) {
+                throw new TorException('Invalid target host');
+            }
+            if ($port < 1 || $port > 65535) {
+                throw new TorException('Invalid target port');
+            }
+            if ($this->relays === []) {
+                $this->bootstrap();
+            }
+
+            $timeout = $this->timeoutFor((float) ($options['timeout'] ?? 30.0));
+            $clientAuthKey = $options['client_auth_key'] ?? null;
+            if ($clientAuthKey !== null && !is_string($clientAuthKey)) {
+                throw new TorException('client_auth_key must be a 32-byte string or base64');
+            }
+
+            if (str_ends_with($host, '.onion')) {
+                [$circuit, $streamId] = $this->openOnionStream($host, $port, $timeout, $clientAuthKey);
+
+                return new TorSocket(
+                    $circuit,
+                    $streamId,
+                    $host,
+                    $port,
+                    (float) ($options['socket_timeout'] ?? $timeout)
+                );
+            }
+
+            if (empty($options['allowClearnet'])) {
+                throw new TorException('Clearnet access is disabled: ' . $host);
+            }
+
+            $exit = $this->pickHops(1, ['Exit', 'Fast', 'Running'], [])[0];
+            $circuit = $this->buildCircuitTo($exit);
+
+            try {
+                $targetHost = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+                    ? '[' . $host . ']'
+                    : $host;
+                $streamId = $circuit->beginStream($targetHost, $port, false, $timeout);
+            } catch (\Throwable $e) {
+                $circuit->close();
+                throw $e;
+            }
+
+            return new TorSocket(
+                $circuit,
+                $streamId,
+                $host,
+                $port,
+                (float) ($options['socket_timeout'] ?? $timeout)
+            );
+        });
+    }
+
+    /**
+     * Resolve a hostname through an exit relay (RELAY_RESOLVE).
+     *
+     * @param array<string, mixed> $options allowClearnet, timeout, deadline
+     * @return string[]
+     */
+    public function resolve(string $host, array $options = []): array
+    {
+        return $this->withDeadline($options, function () use ($host, $options): array {
+            $host = trim($host);
+            if ($host === '' || preg_match('/[\x00-\x20\x7f]/', $host) === 1) {
+                throw new TorException('Invalid hostname');
+            }
+            if (str_ends_with(strtolower($host), '.onion')) {
+                throw new TorException('Onion names are resolved by the hidden-service protocol');
+            }
+            if (empty($options['allowClearnet'])) {
+                throw new TorException('Clearnet access is disabled: ' . $host);
+            }
+            if ($this->relays === []) {
+                $this->bootstrap();
+            }
+
+            $exit = $this->pickHops(1, ['Exit', 'Fast', 'Running'], [])[0];
+            $circuit = $this->buildCircuitTo($exit);
+
+            try {
+                return $circuit->resolve(
+                    $host,
+                    $this->timeoutFor((float) ($options['timeout'] ?? 30.0))
+                );
+            } finally {
+                $circuit->close();
+            }
+        });
+    }
+
+    /**
+     * Run a callback with the optional absolute deadline active.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function withDeadline(array $options, callable $callback): mixed
+    {
+        $deadline = (float) ($options['deadline'] ?? 0.0);
+        $previous = $this->requestDeadline;
+        $this->requestDeadline = $deadline > 0.0 ? $deadline : null;
+
+        try {
+            return $callback();
+        } finally {
+            $this->requestDeadline = $previous;
+        }
     }
 
     /**
