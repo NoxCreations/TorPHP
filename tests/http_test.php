@@ -144,6 +144,22 @@ check('custom Cookie suppresses the jar header', substr_count(strtolower($custom
 $defaultType = RequestBuilder::build('POST', 'example.com', 80, '/', [], 'raw');
 check('body without a type gets a safe default', str_contains($defaultType, "Content-Type: application/octet-stream\r\n"));
 
+$framing = RequestBuilder::build(
+    'POST',
+    'example.com',
+    80,
+    '/',
+    ['Content-Length' => '999', 'Transfer-Encoding' => 'chunked', 'Trailer' => 'X'],
+    'abc'
+);
+check('caller framing headers are removed', !str_contains(strtolower($framing), 'content-length: 999')
+    && !str_contains(strtolower($framing), 'transfer-encoding')
+    && !str_contains(strtolower($framing), 'trailer:'));
+check('builder sets the real Content-Length', str_contains($framing, "Content-Length: 3\r\n"));
+
+$framedGet = RequestBuilder::build('GET', 'example.com', 80, '/', ['Content-Length' => '10'], '');
+check('GET has no caller framing headers', !str_contains(strtolower($framedGet), 'content-length'));
+
 check('path CRLF is rejected', throws(static fn (): string => RequestBuilder::build('GET', 'example.com', 80, "/a\r\nX", [], '')));
 check('header value CRLF is rejected', throws(static fn (): string => RequestBuilder::build('GET', 'example.com', 80, '/', ['X' => "a\r\nb"], '')));
 check('invalid header name is rejected', throws(static fn (): string => RequestBuilder::build('GET', 'example.com', 80, '/', ['Bad Name' => 'x'], '')));
@@ -172,6 +188,14 @@ check('clear removes one host', $jar->headerFor('a.onion') === '');
 $jar->clear();
 check('clear removes every host', $jar->count() === 0);
 
+$secureJar = new CookieJar();
+$secureJar->update('secure.test', ['sid=secret; Secure; Path=/app', 'plain=1; Path=/app']);
+check('Secure cookie is withheld over HTTP', $secureJar->headerFor('secure.test', false, '/app') === 'plain=1');
+check('Secure cookie is sent over HTTPS', $secureJar->headerFor('secure.test', true, '/app') === 'sid=secret; plain=1');
+check('Path scopes a cookie to its prefix', $secureJar->headerFor('secure.test', true, '/app/sub') === 'sid=secret; plain=1');
+check('Path rejects another path', $secureJar->headerFor('secure.test', true, '/other') === '');
+check('query does not change path matching', $secureJar->headerFor('secure.test', true, '/app?q=1') === 'sid=secret; plain=1');
+
 /* ContentDecoder --------------------------------------------------------- */
 
 $text = str_repeat('compress me ', 20);
@@ -185,6 +209,10 @@ $stacked = gzencode(gzcompress($text));
 check('multiple encodings are reversed', ContentDecoder::decodeContent($stacked, 'deflate, gzip') === $text);
 check('malformed gzip is rejected', throws(static fn (): string => ContentDecoder::decodeContent('not gzip', 'gzip')));
 check('unknown encoding is rejected', throws(static fn (): string => ContentDecoder::decodeContent($text, 'br')));
+
+$bomb = gzencode(str_repeat('x', 2_000_000));
+check('decoded output is capped', throws(static fn (): string => ContentDecoder::decodeContent($bomb, 'gzip', 1024)));
+check('decoded output under the cap is accepted', ContentDecoder::decodeContent(gzencode('small'), 'gzip', 1024) === 'small');
 
 check('charset comes from Content-Type', ContentDecoder::parseCharset('text/html; charset=ISO-8859-1', '') === 'iso-8859-1');
 check('charset falls back to a meta tag', ContentDecoder::parseCharset(null, '<meta charset="windows-1252">') === 'windows-1252');

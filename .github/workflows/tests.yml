@@ -36,6 +36,7 @@ jobs:
           for test in \
             tests/run.php \
             tests/http_test.php \
+            tests/http_exchange_test.php \
             tests/redirect_test.php \
             tests/socks_test.php \
             tests/resolver_test.php \

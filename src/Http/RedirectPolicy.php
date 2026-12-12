@@ -30,6 +30,64 @@ final class RedirectPolicy
     }
 
     /**
+     * Remove credentials and Host when a redirect leaves the current origin.
+     *
+     * @param array<string, mixed> $headers
+     * @return array<string, mixed>
+     */
+    public static function stripSensitiveHeaders(array $headers, string $fromUrl, string $toUrl): array
+    {
+        if (self::sameOrigin($fromUrl, $toUrl)) {
+            return $headers;
+        }
+
+        $out = [];
+        foreach ($headers as $name => $value) {
+            if (in_array(strtolower((string) $name), [
+                'authorization',
+                'cookie',
+                'proxy-authorization',
+                'host',
+            ], true)) {
+                continue;
+            }
+            $out[$name] = $value;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Compare scheme, host and effective port, not the path or query.
+     */
+    public static function sameOrigin(string $first, string $second): bool
+    {
+        $a = self::origin($first);
+        $b = self::origin($second);
+
+        return $a !== null && $b !== null && $a === $b;
+    }
+
+    /**
+     * @return array{scheme: string, host: string, port: int}|null
+     */
+    private static function origin(string $url): ?array
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return null;
+        }
+
+        $scheme = strtolower((string) $parts['scheme']);
+
+        return [
+            'scheme' => $scheme,
+            'host' => strtolower((string) $parts['host']),
+            'port' => (int) ($parts['port'] ?? ($scheme === 'https' ? 443 : 80)),
+        ];
+    }
+
+    /**
      * @param array<string, mixed> $headers
      * @return array<string, mixed>
      */

@@ -67,6 +67,13 @@ final class RequestBuilder
             if (!is_string($name) || preg_match('/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+$/', $name) !== 1) {
                 throw new TorException('Invalid HTTP header name');
             }
+
+            // Framing belongs to this builder. Accepting a caller-supplied
+            // length or transfer coding could emit a body that disagree with
+            // the headers.
+            if (in_array(strtolower($name), ['content-length', 'transfer-encoding', 'trailer'], true)) {
+                continue;
+            }
             $combined = self::headerValue($value);
             if (strcasecmp($name, 'cookie') === 0) {
                 $hasCookie = true;

@@ -365,6 +365,9 @@ final class TorClient
                 throw new TorException('Redirect loop detected at ' . $next);
             }
 
+            // Do not replay credentials or a custom Host to another origin.
+            $headers = RedirectPolicy::stripSensitiveHeaders($headers, $current, $next);
+
             // 301/302/303 turn a body-carrying request into a bodyless GET;
             // 307/308 replay the method and body unchanged.
             $nextMethod = RedirectPolicy::nextMethod($response['status'], $method);
@@ -703,7 +706,7 @@ final class TorClient
             $response['url'] = ($tls ? 'https' : 'http') . '://' . $host
                 . ($port === $defaultPort ? '' : ':' . $port) . $path;
 
-            return $this->finalizeResponse($response, $host, $method, $decode, $useCookies);
+            return $this->finalizeResponse($response, $host, $method, $decode, $useCookies, $maxBytes);
         } finally {
             $circuit->close();
         }
@@ -763,7 +766,7 @@ final class TorClient
             $response['url'] = ($tls ? 'https' : 'http') . '://' . $host
                 . ($port === $defaultPort ? '' : ':' . $port) . $path;
 
-            return $this->finalizeResponse($response, $host, $method, $decode, $useCookies);
+            return $this->finalizeResponse($response, $host, $method, $decode, $useCookies, $maxBytes);
         } finally {
             $circuit->close();
         }
@@ -1107,7 +1110,7 @@ final class TorClient
         array $headers = [],
         bool $useCookies = true
     ): array {
-        $cookieHeader = $useCookies ? $this->cookies->headerFor($host) : null;
+        $cookieHeader = $useCookies ? $this->cookies->headerFor($host, $tls, $path) : null;
         $request = RequestBuilder::build(
             $method,
             $host,
@@ -1138,7 +1141,9 @@ final class TorClient
         $raw = '';
         $deadline = microtime(true) + $timeout;
         $contentLength = null;
+        $chunked = false;
         $headersParsed = false;
+        $framingComplete = false;
         $headOnly = strtoupper($method) === 'HEAD';
 
         while (microtime(true) < $deadline) {
@@ -1146,7 +1151,15 @@ final class TorClient
                 $chunk = $tlsStream !== null
                     ? $tlsStream->read(max(0.5, $deadline - microtime(true)))
                     : $circuit->readStreamData($streamId, max(0.5, $deadline - microtime(true)));
-            } catch (TorStreamException) {
+            } catch (TorStreamException $e) {
+                // A close-delimited body ends with RELAY_END reason DONE (6).
+                // A timeout (7) or any other failure before that is truncation.
+                if ($headersParsed
+                    && $contentLength === null
+                    && !$chunked
+                    && $e->getReason() === 6) {
+                    $framingComplete = true;
+                }
                 break;
             }
 
@@ -1167,10 +1180,15 @@ final class TorClient
                     : null;
                 $chunked = isset($parsed['headers']['transfer-encoding'][0])
                     && stripos($parsed['headers']['transfer-encoding'][0], 'chunked') !== false;
+                if ($chunked) {
+                    // Transfer-Encoding overrides Content-Length (RFC 9112).
+                    $contentLength = null;
+                }
 
                 // HEAD, 204 and 304 never carry a body; do not wait for a
                 // Content-Length that describes a body the server will omit.
                 if ($headOnly || in_array($parsed['status'], [204, 304], true) || $contentLength === 0) {
+                    $framingComplete = true;
                     break;
                 }
 
@@ -1183,9 +1201,11 @@ final class TorClient
             if ($headersParsed && $contentLength !== null) {
                 $parsed = DirectoryFetcher::parseHttpResponse($raw);
                 if (strlen($parsed['body']) >= $contentLength) {
+                    $framingComplete = true;
                     break;
                 }
-            } elseif ($headersParsed && str_ends_with($raw, "0\r\n\r\n")) {
+            } elseif ($headersParsed && $chunked && str_ends_with($raw, "0\r\n\r\n")) {
+                $framingComplete = true;
                 break;
             }
         }
@@ -1194,6 +1214,13 @@ final class TorClient
             $tlsStream->close();
         }
         $circuit->closeStream($streamId);
+
+        if (!$headersParsed) {
+            throw new TorException('Connection closed before the HTTP response headers');
+        }
+        if (!$framingComplete) {
+            throw new TorException('Truncated HTTP response body');
+        }
 
         $response = DirectoryFetcher::parseHttpResponse($raw);
         if ($headOnly || in_array($response['status'], [204, 304], true)) {
@@ -1214,7 +1241,8 @@ final class TorClient
         string $host,
         string $method,
         bool $decode,
-        bool $useCookies
+        bool $useCookies,
+        int $maxBytes = 8388608
     ): array {
         if ($useCookies && isset($response['headers']['set-cookie'])) {
             $this->cookies->update($host, $response['headers']['set-cookie']);
@@ -1226,7 +1254,8 @@ final class TorClient
             && isset($response['headers']['content-encoding'][0])) {
             $response['body'] = ContentDecoder::decodeContent(
                 $response['body'],
-                $response['headers']['content-encoding'][0]
+                $response['headers']['content-encoding'][0],
+                $maxBytes
             );
         }
 

@@ -48,5 +48,41 @@ check('Content-Type is removed after 302', !isset($stripped['Content-Type']));
 check('Content-Length is removed case-insensitively', !isset($stripped['content-length']));
 check('other headers survive', ($stripped['Authorization'] ?? null) === 'Bearer x' && ($stripped['X-Keep'] ?? null) === 'yes');
 
+$sensitive = [
+    'Authorization' => 'Bearer secret',
+    'Cookie' => 'sid=secret',
+    'Host' => 'old.example',
+    'X-Keep' => 'yes',
+];
+$crossOrigin = RedirectPolicy::stripSensitiveHeaders(
+    $sensitive,
+    'http://a.example/start',
+    'https://a.example/next'
+);
+check('scheme change strips credentials', !isset($crossOrigin['Authorization']) && !isset($crossOrigin['Cookie']));
+check('scheme change strips custom Host', !isset($crossOrigin['Host']));
+check('scheme change keeps ordinary headers', ($crossOrigin['X-Keep'] ?? null) === 'yes');
+
+$sameOrigin = RedirectPolicy::stripSensitiveHeaders(
+    $sensitive,
+    'http://a.example/start',
+    'http://a.example/next'
+);
+check('same-origin redirect keeps credentials', ($sameOrigin['Authorization'] ?? null) === 'Bearer secret');
+
+$portChange = RedirectPolicy::stripSensitiveHeaders(
+    $sensitive,
+    'http://a.example/start',
+    'http://a.example:8080/next'
+);
+check('port change is a different origin', !isset($portChange['Authorization']));
+
+$hostChange = RedirectPolicy::stripSensitiveHeaders(
+    $sensitive,
+    'http://a.example/start',
+    'http://b.example/next'
+);
+check('host change strips credentials', !isset($hostChange['Authorization']) && !isset($hostChange['Host']));
+
 echo "\nPassed: {$passed}   Failed: {$failed}\n";
 exit($failed === 0 ? 0 : 1);

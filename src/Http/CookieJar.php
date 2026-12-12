@@ -5,14 +5,16 @@ declare(strict_types=1);
 namespace Torv3\Http;
 
 /**
- * Host-only session cookies.
+ * Host-only session cookies with Secure, Path and expiry enforcement.
  *
  * This is intentionally smaller than a browser jar: a cookie set by one host
  * is never sent to another, and no persistence or public-suffix rules apply.
  */
 final class CookieJar
 {
-    /** @var array<string, array<string, string>> */
+    /**
+     * @var array<string, array<string, array{value: string, secure: bool, path: string, expires: int|null}>>
+     */
     private array $cookies = [];
 
     /**
@@ -39,23 +41,39 @@ final class CookieJar
             }
             $value = str_replace(["\r", "\n", "\0"], '', trim($value));
 
-            $remove = false;
+            $secure = false;
+            $path = '/';
+            $expires = null;
+
             foreach ($parts as $part) {
                 $lower = strtolower($part);
-                if ($lower === 'max-age=0' || str_starts_with($lower, 'max-age=-')) {
-                    $remove = true;
-                    break;
+                if ($lower === 'secure') {
+                    $secure = true;
+                    continue;
+                }
+                if (str_starts_with($lower, 'path=')) {
+                    $candidate = trim(substr($part, 5));
+                    if ($candidate !== '' && $candidate[0] === '/' && !str_contains($candidate, "\0")) {
+                        $path = $candidate;
+                    }
+                    continue;
+                }
+                if (str_starts_with($lower, 'max-age=')) {
+                    $seconds = trim(substr($part, 8));
+                    if (preg_match('/^-?\d+$/', $seconds) === 1) {
+                        $expires = time() + (int) $seconds;
+                    }
+                    continue;
                 }
                 if (str_starts_with($lower, 'expires=')) {
-                    $expires = strtotime(substr($part, 8));
-                    if ($expires !== false && $expires <= time()) {
-                        $remove = true;
-                        break;
+                    $parsed = strtotime(substr($part, 8));
+                    if ($parsed !== false) {
+                        $expires = $parsed;
                     }
                 }
             }
 
-            if ($remove) {
+            if ($expires !== null && $expires <= time()) {
                 unset($this->cookies[$host][$name]);
                 if (($this->cookies[$host] ?? []) === []) {
                     unset($this->cookies[$host]);
@@ -63,20 +81,43 @@ final class CookieJar
                 continue;
             }
 
-            $this->cookies[$host][$name] = $value;
+            $this->cookies[$host][$name] = [
+                'value' => $value,
+                'secure' => $secure,
+                'path' => $path,
+                'expires' => $expires,
+            ];
         }
     }
 
-    public function headerFor(string $host): string
+    /**
+     * @param string $path Request path, including any query string.
+     */
+    public function headerFor(string $host, bool $https = false, string $path = '/'): string
     {
-        $jar = $this->cookies[strtolower(trim($host))] ?? [];
+        $host = strtolower(trim($host));
+        $jar = $this->cookies[$host] ?? [];
         if ($jar === []) {
             return '';
         }
 
+        $path = explode('?', $path, 2)[0];
+        if ($path === '') {
+            $path = '/';
+        }
+
         $pairs = [];
-        foreach ($jar as $name => $value) {
-            $pairs[] = $name . '=' . $value;
+        foreach ($jar as $name => $cookie) {
+            if ($cookie['expires'] !== null && $cookie['expires'] <= time()) {
+                continue;
+            }
+            if ($cookie['secure'] && !$https) {
+                continue;
+            }
+            if (!self::pathMatches($cookie['path'], $path)) {
+                continue;
+            }
+            $pairs[] = $name . '=' . $cookie['value'];
         }
 
         return implode('; ', $pairs);
@@ -84,7 +125,12 @@ final class CookieJar
 
     public function get(string $host, string $name): ?string
     {
-        return $this->cookies[strtolower(trim($host))][$name] ?? null;
+        $cookie = $this->cookies[strtolower(trim($host))][$name] ?? null;
+        if ($cookie === null || ($cookie['expires'] !== null && $cookie['expires'] <= time())) {
+            return null;
+        }
+
+        return $cookie['value'];
     }
 
     public function clear(?string $host = null): void
@@ -106,5 +152,17 @@ final class CookieJar
         }
 
         return $count;
+    }
+
+    private static function pathMatches(string $cookiePath, string $requestPath): bool
+    {
+        if ($cookiePath === '/') {
+            return true;
+        }
+        if ($requestPath === $cookiePath) {
+            return true;
+        }
+
+        return str_starts_with($requestPath, rtrim($cookiePath, '/') . '/');
     }
 }
